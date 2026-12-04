@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/unbound-method */
 import { jest, describe, it, expect, beforeEach } from '@jest/globals'
 import {
+  axiosMock,
   registerAxiosMock,
   registerCoreMock,
   resetPackageMocks
@@ -28,14 +29,45 @@ const fsMock = {
 
 function mockEmptyUpload(): void {
   fsMock.statSync.mockReturnValue({ size: 0 })
-  fsMock.createReadStream.mockReturnValue({
-    [Symbol.asyncIterator]: () => ({
-      next: async () => {
-        await Promise.resolve()
-        return { done: true, value: undefined }
+  fsMock.createReadStream.mockImplementation((path, range) => ({
+    path,
+    range
+  }))
+}
+
+/** The portal's answers to re-upload, upload and finalize, in that order. */
+function mockPortalUpload(
+  parts: { start: number; end: number }[] = [],
+  etags: (string | undefined)[] = parts.map((_, i) => `"etag-${i + 1}"`)
+): void {
+  ;(axiosMock.post as jest.Mock).mockImplementation(async (url: unknown) => {
+    await Promise.resolve()
+    if (String(url).endsWith('BEGIN_UPLOAD')) {
+      return {
+        data: {
+          parts: parts.map((p, i) => ({
+            part_number: i + 1,
+            url: `https://storage.example/part-${i + 1}?X-Amz-Signature=secret`,
+            byte_range_start: p.start,
+            byte_range_end: p.end
+          }))
+        }
       }
-    })
+    }
+    return { data: { asset_id: 123, version_id: 456, errors: null } }
   })
+  for (const etag of etags) {
+    ;(axiosMock.put as jest.Mock).mockResolvedValueOnce({
+      headers: etag === undefined ? {} : { etag }
+    })
+  }
+}
+
+/** The URL types main posted to, in order. */
+function postedTo(): string[] {
+  return (axiosMock.post as jest.Mock).mock.calls.map(c =>
+    String(c[0]).replace('https://api/', '')
+  )
 }
 
 registerCoreMock()
@@ -96,8 +128,6 @@ describe('main', () => {
     ;(utils.preparePuppeteer as jest.Mock).mockResolvedValue('/chrome')
     ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
       switch (name) {
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '3'
         case 'makeZip':
@@ -118,23 +148,34 @@ describe('main', () => {
     })
   })
 
-  it('should fail if chunkSize is not a number', async () => {
+  it('should ignore chunkSize, which the portal now decides', async () => {
     ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
-      if (name === 'chunkSize') return 'invalid'
-      return ''
+      switch (name) {
+        case 'chunkSize':
+          return 'invalid'
+        case 'assetId':
+          return '123'
+        case 'zipPath':
+          return 'test.zip'
+        case 'maxRetries':
+          return '1'
+        default:
+          return ''
+      }
     })
+    pageMock.evaluate.mockResolvedValueOnce({ url: 'https://forum-redirect' })
+    ;(utils.getFxManifestVersion as jest.Mock).mockReturnValue('1.0.0')
+    mockPortalUpload([{ start: 0, end: 10 }])
 
     await main.run()
 
-    expect(core.setFailed).toHaveBeenCalledWith(
-      'Invalid chunk size. Must be a number.'
-    )
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.info).toHaveBeenCalledWith('Upload completed.')
   })
 
   it('should fail if maxRetries is not a number', async () => {
     ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
       if (name === 'maxRetries') return 'invalid'
-      if (name === 'chunkSize') return '1024'
       return ''
     })
 
@@ -154,8 +195,6 @@ describe('main', () => {
           return 'test.zip'
         case 'beta':
           return 'true'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         default:
@@ -169,7 +208,7 @@ describe('main', () => {
     ;(utils.getChangelog as jest.Mock).mockReturnValue('test changelog')
     ;(fs.statSync as jest.Mock).mockReturnValue({ size: 0 })
     ;(axios.post as jest.Mock).mockResolvedValue({
-      data: { asset_id: 123, version_id: 456, errors: null }
+      data: { asset_id: 123, version_id: 456, errors: null, parts: [] }
     })
 
     await main.run()
@@ -190,8 +229,6 @@ describe('main', () => {
           return 'test.zip'
         case 'cookie':
           return 'test-cookie'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         default:
@@ -207,7 +244,8 @@ describe('main', () => {
       data: {
         asset_id: 123,
         version_id: 456,
-        errors: null
+        errors: null,
+        parts: []
       }
     })
     ;(fs.statSync as jest.Mock).mockReturnValue({ size: 2048 })
@@ -246,8 +284,6 @@ describe('main', () => {
           return 'test.zip'
         case 'cookie':
           return 'test-cookie'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         default:
@@ -264,7 +300,8 @@ describe('main', () => {
       data: {
         asset_id: 789,
         version_id: 101,
-        errors: null
+        errors: null,
+        parts: []
       }
     })
 
@@ -286,8 +323,6 @@ describe('main', () => {
           return '123'
         case 'zipPath':
           return 'provided.zip'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         default:
@@ -299,7 +334,7 @@ describe('main', () => {
     pageMock.url.mockReturnValue('https://portal.cfx.re')
     ;(utils.getFxManifestVersion as jest.Mock).mockReturnValue('1.0.0')
     ;(axios.post as jest.Mock).mockResolvedValue({
-      data: { asset_id: 123, version_id: 456, errors: null }
+      data: { asset_id: 123, version_id: 456, errors: null, parts: [] }
     })
 
     await main.run()
@@ -319,8 +354,6 @@ describe('main', () => {
           return 'test.zip'
         case 'cookie':
           return 'test-cookie'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         case 'deleteOlderVersions':
@@ -342,7 +375,8 @@ describe('main', () => {
       data: {
         asset_id: 123,
         version_id: 456,
-        errors: null
+        errors: null,
+        parts: []
       }
     })
     ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
@@ -377,8 +411,6 @@ describe('main', () => {
             return 'test.zip'
           case 'cookie':
             return 'test-cookie'
-          case 'chunkSize':
-            return '1024'
           case 'maxRetries':
             return '1'
           case 'deleteOlderVersions':
@@ -400,7 +432,8 @@ describe('main', () => {
         data: {
           asset_id: 123,
           version_id: 456,
-          errors: null
+          errors: null,
+          parts: []
         }
       })
       ;(utils.getAssetVersions as jest.Mock)
@@ -442,8 +475,6 @@ describe('main', () => {
           return 'test.zip'
         case 'cookie':
           return 'test-cookie'
-        case 'chunkSize':
-          return '1024'
         case 'maxRetries':
           return '1'
         case 'deleteOlderVersions':
@@ -465,7 +496,8 @@ describe('main', () => {
       data: {
         asset_id: 123,
         version_id: 456,
-        errors: null
+        errors: null,
+        parts: []
       }
     })
     ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
@@ -493,7 +525,6 @@ describe('main', () => {
   it('should skip upload if skipUpload is true', async () => {
     ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
       if (name === 'skipUpload') return 'true'
-      if (name === 'chunkSize') return '1024'
       if (name === 'maxRetries') return '1'
       return ''
     })
@@ -510,7 +541,6 @@ describe('main', () => {
 
   it('should handle axios errors gracefully', async () => {
     ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
-      if (name === 'chunkSize') return '1024'
       if (name === 'maxRetries') return '1'
       if (name === 'assetId') return '123'
       if (name === 'zipPath') return 'test.zip'
@@ -547,14 +577,12 @@ describe('main', () => {
             return '123'
           case 'zipPath':
             return 'test.zip'
-          case 'chunkSize':
-            return '1024'
           case 'maxRetries':
             return '1'
           case 'maxVersions':
             return '5'
           case 'keepVersions':
-            return '^2\.'
+            return '^2\\.'
           case 'beta':
             return 'false'
           default:
@@ -565,7 +593,7 @@ describe('main', () => {
       ;(utils.getFxManifestVersion as jest.Mock).mockReturnValue('3.0.3')
       ;(utils.getChangelog as jest.Mock).mockReturnValue('test changelog')
       ;(axios.post as jest.Mock).mockResolvedValue({
-        data: { asset_id: 123, version_id: 456, errors: null }
+        data: { asset_id: 123, version_id: 456, errors: null, parts: [] }
       })
     })
 
@@ -580,7 +608,7 @@ describe('main', () => {
       await main.run()
 
       expect(core.setFailed).not.toHaveBeenCalled()
-      expect(utils.versionsToPrune).toHaveBeenCalledWith(versions, 5, '^2\.')
+      expect(utils.versionsToPrune).toHaveBeenCalledWith(versions, 5, '^2\\.')
       expect(utils.deleteAssetVersion).toHaveBeenCalledTimes(1)
       expect(utils.deleteAssetVersion).toHaveBeenCalledWith(
         '123',
@@ -595,7 +623,7 @@ describe('main', () => {
 
     it('should delete nothing when the version is already on the asset', async () => {
       ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
-        { id: 9, version: '3.0.3' }
+        { id: 9, version: '3.0.3', state: 'active' }
       ])
 
       await main.run()
@@ -613,14 +641,298 @@ describe('main', () => {
         name === 'ifVersionExists' ? 'skip' : inputs(name)
       )
       ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
-        { id: 9, version: '3.0.3' }
+        { id: 9, version: '3.0.3', state: 'active' }
       ])
 
       await main.run()
 
       expect(core.setFailed).not.toHaveBeenCalled()
+      expect(core.info).toHaveBeenCalledWith(
+        'Version 3.0.3 is already on the asset, skipping.'
+      )
       expect(utils.deleteAssetVersion).not.toHaveBeenCalled()
       expect(axios.post).not.toHaveBeenCalled()
+    })
+
+    describe('when a failed upload left the version unfinished', () => {
+      // What run 47427073570 of zerio-multijobs left on its assets: a 3.0.0
+      // version still in 'created', without a file.
+      const leftover = { id: 9, version: '3.0.3', state: 'created' }
+      const older = { id: 2, version: '2.0.12', state: 'active' }
+
+      let inputs: (name: string) => unknown
+
+      beforeEach(() => {
+        inputs = (core.getInput as jest.Mock).getMockImplementation() as (
+          name: string
+        ) => unknown
+        ;(core.getInput as jest.Mock).mockImplementation((name: string) =>
+          name === 'ifVersionExists' ? 'skip' : inputs(name)
+        )
+        ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
+          older,
+          leftover
+        ])
+        ;(utils.versionsToPrune as jest.Mock).mockReturnValue([])
+        mockPortalUpload([{ start: 0, end: 10 }])
+      })
+
+      it('should not skip, but delete it and upload again', async () => {
+        await main.run()
+
+        expect(core.setFailed).not.toHaveBeenCalled()
+        expect(core.info).not.toHaveBeenCalledWith(
+          'Version 3.0.3 is already on the asset, skipping.'
+        )
+        expect(utils.deleteAssetVersion).toHaveBeenCalledTimes(1)
+        expect(utils.deleteAssetVersion).toHaveBeenCalledWith(
+          '123',
+          9,
+          expect.anything()
+        )
+        expect(postedTo()).toEqual([
+          'REUPLOAD',
+          'BEGIN_UPLOAD',
+          'FINALIZE_UPLOAD'
+        ])
+        const deleted = (utils.deleteAssetVersion as jest.Mock).mock
+          .invocationCallOrder[0]
+        const uploaded = (axios.post as jest.Mock).mock.invocationCallOrder[0]
+        expect(deleted).toBeLessThan(uploaded)
+      })
+
+      it('should say why it deletes the version', async () => {
+        await main.run()
+
+        expect(core.info).toHaveBeenCalledWith(
+          'Version 3.0.3 is on the asset but created ' +
+            '(an earlier upload did not finish): deleting it and uploading again ...'
+        )
+      })
+
+      it('should not count it when making room', async () => {
+        await main.run()
+
+        expect(utils.versionsToPrune).toHaveBeenCalledWith([older], 5, '^2\\.')
+      })
+
+      it('should replace it with ifVersionExists fail too', async () => {
+        ;(core.getInput as jest.Mock).mockImplementation((name: string) =>
+          name === 'ifVersionExists' ? 'fail' : inputs(name)
+        )
+
+        await main.run()
+
+        expect(core.setFailed).not.toHaveBeenCalled()
+        expect(utils.deleteAssetVersion).toHaveBeenCalledWith(
+          '123',
+          9,
+          expect.anything()
+        )
+        expect(postedTo()).toContain('FINALIZE_UPLOAD')
+      })
+
+      it('should still skip when the version is also there active', async () => {
+        ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
+          leftover,
+          { id: 10, version: '3.0.3', state: 'active' }
+        ])
+
+        await main.run()
+
+        expect(core.setFailed).not.toHaveBeenCalled()
+        expect(core.info).toHaveBeenCalledWith(
+          'Version 3.0.3 is already on the asset, skipping.'
+        )
+        expect(utils.deleteAssetVersion).not.toHaveBeenCalled()
+        expect(axios.post).not.toHaveBeenCalled()
+      })
+    })
+  })
+
+  describe('upload', () => {
+    beforeEach(() => {
+      ;(core.getInput as jest.Mock).mockImplementation((name: string) => {
+        switch (name) {
+          case 'assetId':
+            return '123'
+          case 'zipPath':
+            return 'dist/test.zip'
+          case 'maxRetries':
+            return '1'
+          case 'beta':
+            return 'false'
+          default:
+            return ''
+        }
+      })
+      pageMock.evaluate.mockResolvedValueOnce({ url: 'https://forum-redirect' })
+      ;(utils.getFxManifestVersion as jest.Mock).mockReturnValue('3.0.0')
+      ;(utils.getChangelog as jest.Mock).mockReturnValue('changelog')
+      fsMock.statSync.mockReturnValue({ size: 25 })
+    })
+
+    it('should use the endpoints of the portal upload form, not upload-chunk', async () => {
+      mockPortalUpload([{ start: 0, end: 25 }])
+
+      await main.run()
+
+      expect(core.setFailed).not.toHaveBeenCalled()
+      expect(postedTo()).toEqual([
+        'REUPLOAD',
+        'BEGIN_UPLOAD',
+        'FINALIZE_UPLOAD'
+      ])
+      const urlTypes = (utils.getUrl as jest.Mock).mock.calls.map(c => c[0])
+      expect(urlTypes).not.toContain('UPLOAD_CHUNK')
+      expect(urlTypes).not.toContain('COMPLETE_UPLOAD')
+    })
+
+    it('should create the version without chunk fields', async () => {
+      mockPortalUpload([{ start: 0, end: 25 }])
+
+      await main.run()
+
+      expect(axios.post).toHaveBeenNthCalledWith(
+        1,
+        'https://api/REUPLOAD',
+        {
+          name: 'test.zip',
+          original_file_name: 'test.zip',
+          release_candidate: false,
+          version: '3.0.0',
+          changelog: 'changelog'
+        },
+        { headers: { Cookie: '_t=test-cookie' } }
+      )
+      expect(utils.getUrl).toHaveBeenCalledWith('REUPLOAD', { id: '123' })
+    })
+
+    it('should ask for the parts with the file size', async () => {
+      mockPortalUpload([{ start: 0, end: 25 }])
+
+      await main.run()
+
+      expect(axios.post).toHaveBeenNthCalledWith(
+        2,
+        'https://api/BEGIN_UPLOAD',
+        { size: 25 },
+        { headers: { Cookie: '_t=test-cookie' } }
+      )
+      expect(utils.getUrl).toHaveBeenCalledWith('BEGIN_UPLOAD', {
+        id: 123,
+        version_id: 456
+      })
+    })
+
+    it('should PUT each byte range to its presigned URL, without cookies', async () => {
+      mockPortalUpload([
+        { start: 0, end: 10 },
+        { start: 10, end: 25 }
+      ])
+
+      await main.run()
+
+      expect(axios.put).toHaveBeenCalledTimes(2)
+      expect(axios.put).toHaveBeenNthCalledWith(
+        1,
+        'https://storage.example/part-1?X-Amz-Signature=secret',
+        { path: 'dist/test.zip', range: { start: 0, end: 9 } },
+        expect.objectContaining({
+          headers: { 'Content-Length': 10, 'Content-Type': false }
+        })
+      )
+      expect(axios.put).toHaveBeenNthCalledWith(
+        2,
+        'https://storage.example/part-2?X-Amz-Signature=secret',
+        { path: 'dist/test.zip', range: { start: 10, end: 24 } },
+        expect.objectContaining({
+          headers: { 'Content-Length': 15, 'Content-Type': false }
+        })
+      )
+      expect(core.info).toHaveBeenCalledWith('Uploaded part 2/2')
+    })
+
+    it('should finalize with every part and its ETag', async () => {
+      mockPortalUpload(
+        [
+          { start: 0, end: 10 },
+          { start: 10, end: 25 }
+        ],
+        ['"a"', '"b"']
+      )
+
+      await main.run()
+
+      expect(axios.post).toHaveBeenNthCalledWith(
+        3,
+        'https://api/FINALIZE_UPLOAD',
+        {
+          uploaded_parts: [
+            { part_number: 1, etag: '"a"' },
+            { part_number: 2, etag: '"b"' }
+          ]
+        },
+        { headers: { Cookie: '_t=test-cookie' } }
+      )
+      expect(core.info).toHaveBeenCalledWith('Upload completed.')
+    })
+
+    it('should not finalize when a part returns no ETag', async () => {
+      mockPortalUpload(
+        [
+          { start: 0, end: 10 },
+          { start: 10, end: 25 }
+        ],
+        [undefined]
+      )
+
+      await main.run()
+
+      expect(core.setFailed).toHaveBeenCalledWith(
+        'Failed to upload part 1: no ETag returned.'
+      )
+      expect(axios.put).toHaveBeenCalledTimes(1)
+      expect(postedTo()).not.toContain('FINALIZE_UPLOAD')
+    })
+
+    it('should fail when the portal returns no parts', async () => {
+      ;(axios.post as jest.Mock)
+        .mockResolvedValueOnce({ data: { asset_id: 123, version_id: 456 } })
+        .mockResolvedValueOnce({ data: {} })
+
+      await main.run()
+
+      expect(core.setFailed).toHaveBeenCalledWith(
+        'The portal returned no upload parts. See debug logs for more information.'
+      )
+      expect(postedTo()).not.toContain('FINALIZE_UPLOAD')
+    })
+
+    it('should name the failed request, without its query string', async () => {
+      mockPortalUpload([{ start: 0, end: 25 }])
+      const error = Object.assign(
+        new Error('Request failed with status code 404'),
+        {
+          config: {
+            method: 'put',
+            url: 'https://storage.example/part-1?X-Amz-Signature=secret'
+          },
+          response: { status: 404, data: '404 page not found' }
+        }
+      )
+      ;(axios.isAxiosError as unknown as jest.Mock).mockReturnValue(true)
+      ;(axios.put as jest.Mock).mockReset()
+      ;(axios.put as jest.Mock).mockRejectedValueOnce(error)
+
+      await main.run()
+
+      expect(core.error).toHaveBeenCalledWith(
+        'Request: PUT https://storage.example/part-1'
+      )
+      expect(core.setFailed).toHaveBeenCalledWith(
+        'Request failed with status code 404'
+      )
     })
   })
 })

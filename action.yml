@@ -54,17 +54,19 @@ inputs:
     required: false
   ifVersionExists:
     description:
-      'With maxVersions: what to do when the asset already has this version,
-      fail (default) or skip'
+      'With maxVersions: what to do when the asset already has this version
+      active, fail (default) or skip. A version an earlier upload left
+      unfinished is deleted and uploaded again either way'
     required: false
     default: fail
   skipUpload:
     description: 'Skip the upload and only go through the login process'
     required: false
   chunkSize:
-    description: 'The chunk size to split the file into'
+    description: 'Ignored: the portal now decides how the file is split'
+    deprecationMessage:
+      'chunkSize is ignored: the portal now decides how the file is split.'
     required: false
-    default: 2097152
 
 runs:
   using: node24
