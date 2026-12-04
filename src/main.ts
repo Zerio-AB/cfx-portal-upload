@@ -1,12 +1,17 @@
 import * as core from '@actions/core'
 import puppeteer from 'puppeteer'
 import type { Browser, Page } from 'puppeteer'
-import FormData from 'form-data'
 import axios from 'axios'
 
 import { createReadStream, statSync } from 'fs'
 import { basename } from 'path'
-import { ReUploadResponse, SSOResponseBody } from './types.js'
+import {
+  BeginUploadResponse,
+  ReUploadResponse,
+  SSOResponseBody,
+  UploadedPart,
+  UploadPart
+} from './types.js'
 import {
   deleteIfExists,
   resolveAssetId,
@@ -49,7 +54,6 @@ export async function run(): Promise<void> {
     const deleteOlderVersions =
       core.getInput('deleteOlderVersions').toLowerCase() === 'true'
 
-    const chunkSize = parseInt(core.getInput('chunkSize'))
     const maxRetries = parseInt(core.getInput('maxRetries'))
     // Not a number (or unset) means off; the portal's own limit still applies.
     const maxVersions = parseInt(core.getInput('maxVersions')) || 0
@@ -57,10 +61,6 @@ export async function run(): Promise<void> {
     // With maxVersions: 'skip' when the asset already has the version; anything else fails.
     const skipExisting =
       (core.getInput('ifVersionExists') || '').toLowerCase() === 'skip'
-
-    if (isNaN(chunkSize)) {
-      throw new Error('Invalid chunk size. Must be a number.')
-    }
 
     if (isNaN(maxRetries)) {
       throw new Error('Invalid max retries. Must be a number.')
@@ -104,9 +104,10 @@ export async function run(): Promise<void> {
 
     // The portal refuses an upload once an asset is full, so make room first.
     if (maxVersions > 0) {
-      const versions = await getAssetVersions(assetId, cookies)
+      let versions = await getAssetVersions(assetId, cookies)
+      const sameVersion = versions.filter(v => v.version === version)
 
-      if (versions.some(v => v.version === version)) {
+      if (sameVersion.some(v => v.state === 'active')) {
         // A re-run after a partial release: this asset already took it.
         if (skipExisting) {
           core.info(`Version ${version} is already on the asset, skipping.`)
@@ -114,6 +115,17 @@ export async function run(): Promise<void> {
         }
         throw new Error(`Version ${version} is already on the asset.`)
       }
+
+      // An upload that failed part way leaves its version behind, still in
+      // 'created' and with no file. It is not a release: replace it.
+      for (const v of sameVersion) {
+        core.info(
+          `Version ${version} is on the asset but ${v.state || 'not active'} ` +
+            `(an earlier upload did not finish): deleting it and uploading again ...`
+        )
+        await deleteAssetVersion(assetId, v.id, cookies)
+      }
+      versions = versions.filter(v => !sameVersion.includes(v))
 
       for (const v of versionsToPrune(versions, maxVersions, keepVersions)) {
         core.info(`Making room: deleting version ${v.version || v.id} ...`)
@@ -125,7 +137,6 @@ export async function run(): Promise<void> {
     const uploadedVersionId = await uploadZip(
       zipPath,
       assetId,
-      chunkSize,
       cookies,
       beta,
       version,
@@ -177,6 +188,13 @@ export async function run(): Promise<void> {
       const message = error.message
 
       core.error(`API Request failed [${status}]: ${message}`)
+      if (error.config?.url) {
+        // Without the query string: a part's presigned URL carries a signature.
+        const url = error.config.url.split('?')[0]
+        core.error(
+          `Request: ${(error.config.method ?? '').toUpperCase()} ${url}`
+        )
+      }
       if (data) {
         core.error(`Response body: ${JSON.stringify(data, null, 2)}`)
       }
@@ -346,37 +364,30 @@ async function getZipPath(
 }
 
 /**
- * Starts the re-upload process by uploading the asset in chunks.
+ * Creates the new version on the asset. The version stays in state 'created',
+ * without a file, until its upload is finalized.
  * @param zipPath
  * @param assetId
- * @param chunkSize
  * @param cookies
  * @param beta
  * @param version
  * @param changelog
- * @returns {Promise<[number, number]>} Resolves when the re-upload process is initiated successfully.
- * @throws If the re-upload fails due to errors in the response.
+ * @returns {Promise<[number, number]>} Resolves with the asset ID and the new version ID.
+ * @throws If the portal reports errors in the response.
  */
 async function startReupload(
   zipPath: string,
   assetId: string,
-  chunkSize: number,
   cookies: string,
   beta: boolean,
   version: string,
   changelog: string
 ): Promise<[number, number]> {
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
   const originalFileName = basename(zipPath)
-  const chunkCount = Math.ceil(totalSize / chunkSize)
 
   core.info('Starting upload ...')
 
-  core.debug(`Total size: ${totalSize}`)
   core.debug(`Original file name: ${originalFileName}`)
-  core.debug(`Chunk size: ${chunkSize}`)
-  core.debug(`Chunk count: ${chunkCount}`)
   core.debug(`Beta: ${beta}`)
   core.debug(`Version: ${version}`)
   core.debug(`Changelog: ${changelog}`)
@@ -384,12 +395,8 @@ async function startReupload(
   const reUploadResponse = await axios.post<ReUploadResponse>(
     getUrl('REUPLOAD', { id: assetId }),
     {
-      chunk_count: chunkCount,
-      chunk_size: chunkSize,
       name: originalFileName,
       original_file_name: originalFileName,
-      total_size: totalSize,
-
       release_candidate: beta,
       version: version,
       changelog: changelog
@@ -401,7 +408,7 @@ async function startReupload(
     }
   )
 
-  if (reUploadResponse.data.errors !== null) {
+  if (reUploadResponse.data.errors) {
     core.debug(JSON.stringify(reUploadResponse.data.errors))
     throw new Error(
       'Failed to re-upload file. See debug logs for more information.'
@@ -412,10 +419,11 @@ async function startReupload(
 }
 
 /**
- * Uploads a zip file in chunks to the specified asset.
+ * Uploads a zip file as a new version of the asset, the way the portal's own
+ * upload form does: create the version, ask for presigned part URLs, PUT each
+ * part, then finalize with the parts' ETags.
  * @param zipPath
  * @param assetId
- * @param chunkSize.
  * @param cookies
  * @param beta
  * @param version
@@ -426,7 +434,6 @@ async function startReupload(
 async function uploadZip(
   zipPath: string,
   assetId: string,
-  chunkSize: number,
   cookies: string,
   beta: boolean,
   version: string,
@@ -435,65 +442,102 @@ async function uploadZip(
   const [assetIdReupload, versionId] = await startReupload(
     zipPath,
     assetId,
-    chunkSize,
     cookies,
     beta,
     version,
     changelog
   )
 
-  let chunkIndex = 0
+  const size = statSync(zipPath).size
+  core.debug(`Total size: ${size}`)
 
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
-  const chunkCount = Math.ceil(totalSize / chunkSize)
-
-  const stream = createReadStream(zipPath, { highWaterMark: chunkSize })
-
-  for await (const chunk of stream) {
-    const form = new FormData()
-    form.append('chunk_id', chunkIndex)
-    form.append('chunk', chunk, {
-      filename: 'blob',
-      contentType: 'application/octet-stream'
-    })
-
-    await axios.post(
-      getUrl('UPLOAD_CHUNK', { id: assetIdReupload, version_id: versionId }),
-      form,
-      {
-        headers: {
-          ...form.getHeaders(),
-          Cookie: cookies
-        }
+  const beginResponse = await axios.post<BeginUploadResponse>(
+    getUrl('BEGIN_UPLOAD', { id: assetIdReupload, version_id: versionId }),
+    { size },
+    {
+      headers: {
+        Cookie: cookies
       }
+    }
+  )
+
+  const parts = beginResponse.data?.parts
+  if (!Array.isArray(parts)) {
+    core.debug(JSON.stringify(beginResponse.data))
+    throw new Error(
+      'The portal returned no upload parts. See debug logs for more information.'
     )
-
-    core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
-
-    chunkIndex++
   }
 
-  await completeUpload(assetIdReupload, versionId, cookies)
+  const uploadedParts: UploadedPart[] = []
+
+  for (const part of parts) {
+    uploadedParts.push(await uploadPart(zipPath, part))
+    core.info(`Uploaded part ${uploadedParts.length}/${parts.length}`)
+  }
+
+  await finalizeUpload(assetIdReupload, versionId, uploadedParts, cookies)
 
   return versionId
 }
 
 /**
- * Completes the upload process.
+ * Uploads one part of the zip file to its presigned storage URL. The portal's
+ * cookies are not sent: the URL is not the portal's, and it is already signed.
+ * @param zipPath
+ * @param part
+ * @returns {Promise<UploadedPart>} Resolves with the part number and its ETag.
+ * @throws If the storage does not return an ETag.
+ */
+async function uploadPart(
+  zipPath: string,
+  part: UploadPart
+): Promise<UploadedPart> {
+  const { part_number, url, byte_range_start, byte_range_end } = part
+
+  const response = await axios.put(
+    url,
+    createReadStream(zipPath, {
+      start: byte_range_start,
+      end: byte_range_end - 1 // createReadStream's end is inclusive
+    }),
+    {
+      headers: {
+        'Content-Length': byte_range_end - byte_range_start,
+        // The portal's form sends a Blob slice with no type, so no Content-Type.
+        'Content-Type': false
+      },
+      maxBodyLength: Infinity,
+      maxRedirects: 0 // Following a redirect would buffer the whole part.
+    }
+  )
+
+  const etag = (response.headers as Record<string, unknown>)?.etag
+
+  if (typeof etag !== 'string' || etag.length === 0) {
+    throw new Error(`Failed to upload part ${part_number}: no ETag returned.`)
+  }
+
+  return { part_number, etag }
+}
+
+/**
+ * Finalizes the upload, which gives the version its file.
  * @param assetId
  * @param versionId
+ * @param uploadedParts
  * @param cookies
  * @returns {Promise<void>} Resolves when the upload is complete.
  */
-async function completeUpload(
+async function finalizeUpload(
   assetId: number,
   versionId: number,
+  uploadedParts: UploadedPart[],
   cookies: string
 ): Promise<void> {
   await axios.post(
-    getUrl('COMPLETE_UPLOAD', { id: assetId, version_id: versionId }),
-    {},
+    getUrl('FINALIZE_UPLOAD', { id: assetId, version_id: versionId }),
+    { uploaded_parts: uploadedParts },
     {
       headers: {
         Cookie: cookies

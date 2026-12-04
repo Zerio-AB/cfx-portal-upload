@@ -280,6 +280,23 @@ describe('utils', () => {
       const url = getUrl('REUPLOAD', { id: 123 })
       expect(url).toBe(Urls.API + Urls.REUPLOAD.replace('{id}', '123'))
     })
+
+    it('should build the upload endpoints of the portal upload form', () => {
+      expect(getUrl('REUPLOAD', { id: 31969 })).toBe(
+        'https://portal-api.cfx.re/v1/assets/31969/re-upload'
+      )
+      expect(getUrl('BEGIN_UPLOAD', { id: 31969, version_id: 7 })).toBe(
+        'https://portal-api.cfx.re/v1/assets/31969/versions/7/upload'
+      )
+      expect(getUrl('FINALIZE_UPLOAD', { id: 31969, version_id: 7 })).toBe(
+        'https://portal-api.cfx.re/v1/assets/31969/versions/7/upload/finalize'
+      )
+    })
+
+    it('should no longer know the removed chunk endpoints', () => {
+      expect(Object.keys(Urls)).not.toContain('UPLOAD_CHUNK')
+      expect(Object.keys(Urls)).not.toContain('COMPLETE_UPLOAD')
+    })
   })
 
   describe('getEnv', () => {
