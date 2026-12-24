@@ -104,7 +104,19 @@ export async function run(): Promise<void> {
 
     // The portal refuses an upload once an asset is full, so make room first.
     if (maxVersions > 0) {
-      const versions = await getAssetVersions(assetId, cookies)
+      const allVersions = await getAssetVersions(assetId, cookies)
+
+      // An upload that failed halfway leaves a version without files. Nobody
+      // can download it, so it must not count as released or push out a
+      // version that works.
+      const unfinished = allVersions.filter(v => v.state === 'created')
+      for (const v of unfinished) {
+        core.info(
+          `Deleting version ${v.version || v.id}: its upload never finished ...`
+        )
+        await deleteAssetVersion(assetId, v.id, cookies)
+      }
+      const versions = allVersions.filter(v => !unfinished.includes(v))
 
       if (versions.some(v => v.version === version)) {
         // A re-run after a partial release: this asset already took it.

@@ -622,5 +622,30 @@ describe('main', () => {
       expect(utils.deleteAssetVersion).not.toHaveBeenCalled()
       expect(axios.post).not.toHaveBeenCalled()
     })
+
+    it('should replace a version whose upload never finished', async () => {
+      const inputs = (core.getInput as jest.Mock).getMockImplementation()!
+      ;(core.getInput as jest.Mock).mockImplementation((name: string) =>
+        name === 'ifVersionExists' ? 'skip' : inputs(name)
+      )
+      const working = { id: 7, version: '3.0.1', state: 'active' }
+      ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
+        { id: 9, version: '3.0.3', state: 'created' },
+        { id: 8, version: '3.0.2', state: 'created' },
+        working
+      ])
+      ;(utils.versionsToPrune as jest.Mock).mockReturnValue([])
+
+      await main.run()
+
+      expect(core.setFailed).not.toHaveBeenCalled()
+      const deleted = (utils.deleteAssetVersion as jest.Mock).mock.calls.map(
+        call => call[1]
+      )
+      expect(deleted).toEqual([9, 8])
+      // Only versions people can download count towards the limit.
+      expect(utils.versionsToPrune).toHaveBeenCalledWith([working], 5, '^2\.')
+      expect(axios.post).toHaveBeenCalled()
+    })
   })
 })

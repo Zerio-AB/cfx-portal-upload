@@ -55,7 +55,8 @@ inputs:
   ifVersionExists:
     description:
       'With maxVersions: what to do when the asset already has this version,
-      fail (default) or skip'
+      fail (default) or skip. A version whose upload never finished is deleted
+      and uploaded again'
     required: false
     default: fail
   skipUpload:

@@ -119254,7 +119254,15 @@ async function run() {
       assetId = await resolveAssetId(assetName, cookies);
     }
     if (maxVersions > 0) {
-      const versions = await getAssetVersions(assetId, cookies);
+      const allVersions = await getAssetVersions(assetId, cookies);
+      const unfinished = allVersions.filter((v2) => v2.state === "created");
+      for (const v2 of unfinished) {
+        core2.info(
+          `Deleting version ${v2.version || v2.id}: its upload never finished ...`
+        );
+        await deleteAssetVersion(assetId, v2.id, cookies);
+      }
+      const versions = allVersions.filter((v2) => !unfinished.includes(v2));
       if (versions.some((v2) => v2.version === version)) {
         if (skipExisting) {
           core2.info(`Version ${version} is already on the asset, skipping.`);
