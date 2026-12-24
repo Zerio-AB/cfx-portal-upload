@@ -127,6 +127,16 @@ export async function run(): Promise<void> {
       }
       versions = versions.filter(v => !sameVersion.includes(v))
 
+      // The same goes for other versions: with no file they are no use to
+      // anyone, but each takes a slot that a working version would lose.
+      for (const v of versions.filter(x => x.state === 'created')) {
+        core.info(
+          `Deleting version ${v.version || v.id}: its upload never finished ...`
+        )
+        await deleteAssetVersion(assetId, v.id, cookies)
+      }
+      versions = versions.filter(v => v.state !== 'created')
+
       for (const v of versionsToPrune(versions, maxVersions, keepVersions)) {
         core.info(`Making room: deleting version ${v.version || v.id} ...`)
         await deleteAssetVersion(assetId, v.id, cookies)

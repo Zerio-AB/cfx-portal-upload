@@ -243,7 +243,7 @@ jobs:
       # Pinned to a commit of this repository, so the upload code a release
       # runs can't change under it.
       - name: Upload to the Cfx portal
-        uses: Zerio-AB/cfx-portal-upload@f2ba3783790554f688197e1617a9ab68c9db6d85
+        uses: Zerio-AB/cfx-portal-upload@b4eabaa64dd65658a46b3d6d68501d22a926d7ca
         with:
           cookie: ${{ secrets.FORUM_COOKIE }}
           assetName: ${{ matrix.asset }}

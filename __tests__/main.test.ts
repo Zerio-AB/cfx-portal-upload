@@ -716,6 +716,23 @@ describe('main', () => {
         expect(utils.versionsToPrune).toHaveBeenCalledWith([older], 5, '^2\\.')
       })
 
+      it('should clear other unfinished versions before working ones', async () => {
+        ;(utils.getAssetVersions as jest.Mock).mockResolvedValue([
+          leftover,
+          { id: 8, version: '3.0.2', state: 'created' },
+          older
+        ])
+
+        await main.run()
+
+        const deleted = (utils.deleteAssetVersion as jest.Mock).mock.calls.map(
+          call => call[1]
+        )
+        expect(deleted).toEqual([9, 8])
+        expect(utils.versionsToPrune).toHaveBeenCalledWith([older], 5, '^2\\.')
+        expect(postedTo()).toContain('FINALIZE_UPLOAD')
+      })
+
       it('should replace it with ifVersionExists fail too', async () => {
         ;(core.getInput as jest.Mock).mockImplementation((name: string) =>
           name === 'ifVersionExists' ? 'fail' : inputs(name)

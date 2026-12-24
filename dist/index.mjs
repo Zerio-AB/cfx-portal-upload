@@ -119263,6 +119263,13 @@ async function run() {
         await deleteAssetVersion(assetId, v2.id, cookies);
       }
       versions = versions.filter((v2) => !sameVersion.includes(v2));
+      for (const v2 of versions.filter((x2) => x2.state === "created")) {
+        core2.info(
+          `Deleting version ${v2.version || v2.id}: its upload never finished ...`
+        );
+        await deleteAssetVersion(assetId, v2.id, cookies);
+      }
+      versions = versions.filter((v2) => v2.state !== "created");
       for (const v2 of versionsToPrune(versions, maxVersions, keepVersions)) {
         core2.info(`Making room: deleting version ${v2.version || v2.id} ...`);
         await deleteAssetVersion(assetId, v2.id, cookies);
